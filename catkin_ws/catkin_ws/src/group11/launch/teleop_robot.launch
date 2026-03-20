@@ -1,0 +1,13 @@
+<launch>
+  <!-- Step 1: roscore 不用特別寫，roslaunch 會自動幫你跑 -->
+
+  <!-- Step 2: 啟動 rosserial (連 Arduino) -->
+  <node pkg="rosserial_python" type="serial_node.py" name="arduino_serial" output="screen">
+    <param name="port" value="/dev/ttyACM0"/>   <!-- 你的 Arduino USB 連接埠 -->
+    <param name="baud" value="115200"/>         <!-- 必須跟 Arduino 設定一致 -->
+  </node>
+
+  <!-- Step 3: 啟動 Teleop Python 節點 -->
+  <node pkg="group11" type="demo2.py" name="teleop_keys" output="screen" cwd="node"/>
+</launch>
+

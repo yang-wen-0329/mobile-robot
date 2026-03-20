@@ -1,0 +1,10 @@
+    last_pid_ms = now;
+    if (current_dir != STOP) updatePID();
+  }
+
+  // 若有指定秒數，到點就停
+  if (action_end_ms && now >= action_end_ms) {
+    stopMotors();
+  }
+}
+

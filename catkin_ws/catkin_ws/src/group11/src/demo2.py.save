@@ -1,0 +1,108 @@
+# -*- coding: utf-8 -*-# -*- coding: utf-8 -*-
+# Raspberry Pi + L298N + 2 Motors + Encoders + PID control
+
+import RPi.GPIO as GPIO
+import time
+from simple_pid import PID
+
+# -------------------------------
+# 腳位設定
+# -------------------------------
+# 馬達 A (左輪)
+ENA = 18   # PWM
+IN1 = 23
+IN2 = 24
+ENC_A = 25  # 左輪編碼器
+
+# 馬達 B (右輪)
+ENB = 13   # PWM
+IN3 = 20
+IN4 = 21
+ENC_B = 19  # 右輪編碼器
+
+# GPIO 初始化
+GPIO.setmode(GPIO.BCM)
+GPIO.setup([ENA, IN1, IN2, ENB, IN3, IN4], GPIO.OUT)
+GPIO.setup(ENC_A, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+GPIO.setup(ENC_B, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+
+# PWM 初始化
+pwmA = GPIO.PWM(ENA, 1000)  # 1kHz
+pwmB = GPIO.PWM(ENB, 1000)
+pwmA.start(0)
+pwmB.start(0)
+
+# -------------------------------
+# 編碼器計數
+# -------------------------------
+countA = 0
+countB = 0
+
+def encA_callback(channel):
+    global countA
+    countA += 1
+
+def encB_callback(channel):
+    global countB
+    countB += 1
+
+GPIO.add_event_detect(ENC_A, GPIO.RISING, callback=encA_callback)
+GPIO.add_event_detect(ENC_B, GPIO.RISING, callback=encB_callback)
+
+# -------------------------------
+# PID 控制器
+# -------------------------------
+target_rpm = 150 # 目標轉速
+
+pidA = PID(1.0, 0.1, 0.05, setpoint=target_rpm)
+pidA.output_limits = (0, 100)  # 限制輸出 PWM 0~100%
+
+pidB = PID(1.0, 0.1, 0.05, setpoint=target_rpm)
+pidB.output_limits = (0, 100)
+
+# -------------------------------
+# 馬達方向設定
+# -------------------------------
+def forward():
+    # 馬達 A forward
+    GPIO.output(IN1, GPIO.LOW)
+    GPIO.output(IN2, GPIO.HIGH)
+    # 馬達 B forward
+    GPIO.output(IN3, GPIO.LOW)
+    GPIO.output(IN4, GPIO.HIGH)
+
+def stop():
+    pwmA.ChangeDutyCycle(0)
+    pwmB.ChangeDutyCycle(0)
+
+# -------------------------------
+# 主程式
+# -------------------------------
+try:
+    forward()
+    while True:
+        # 每 1 秒計算一次 RPM
+        countA = 0
+        countB = 0
+        time.sleep(1)
+
+        # ⚠️ 注意：這裡假設 1 tick = 1 轉，實際上需依編碼器規格修改
+        rpmA = countA * 60
+        rpmB = countB * 60
+
+        # PID 計算新的 PWM
+        controlA = pidA(rpmA)
+        controlB = pidB(rpmB)
+
+        pwmA.ChangeDutyCycle(controlA)
+        pwmB.ChangeDutyCycle(controlB)
+
+        print(f"左輪 RPM={rpmA}, PWM={controlA:.2f} | 右輪 RPM={rpmB}, PWM={controlB:.2f}")
+
+except KeyboardInterrupt:
+    print("結束程式，馬達停止")
+    stop()
+    pwmA.stop()
+    pwmB.stop()
+    GPIO.cleanup()
+

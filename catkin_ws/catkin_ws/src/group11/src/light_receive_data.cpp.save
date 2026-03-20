@@ -1,0 +1,228 @@
+#include <ros/ros.h>
+#include <geometry_msgs/Twist.h>
+#include <std_msgs/Int16.h>
+#include <wiringPi.h>
+
+/* ================== 腳位（BCM 編號） ================== */
+static const int PIN_LIGHT   = 22; // 光敏 D0：亮=0、暗=1（Active-Low）
+static const int PIN_BUMP_R  = 17; // 右碰撞：未碰=1、碰到=0
+static const int PIN_BUMP_L  = 27; // 左碰撞：未碰=1、碰到=0
+static const int PIN_KILL    = 23; // 緊急停止：未觸發=1、觸發=0（gpio -g read 23）
+
+/* ================== 時序參數（毫秒） ================== */
+static const double START_DELAY_MS  = 600.0;   // roslaunch 後稍等再開始
+static const double BACK_MS         = 3000.0;  // 碰撞後退  秒
+static const double ONE_TURN_MS     = 700.0;  // 估計 1 圈所需時
+static const double SPIN_TURNS      = 1.25;    // 旋轉 1 又 1/4 圈
+static const double SPIN_BLOCK_MS   = ONE_TURN_MS * SPIN_TURNS; // 6250ms
+
+/* ================== 光敏去抖（較靈敏） ================== */
+static const int LIGHT_ON_CONSEC  = 2; // 亮連續 2 次視為亮
+static const int LIGHT_OFF_CONSEC = 4; // 暗連續 4 次視為暗
+
+/* =========== 日光抑制（只在旋轉尋光時生效） =========== */
+static const double SUN_SUPPRESS_MS          = 3000.0; // 亮連續超過此時間 => 當作日光
+static const int    SUN_NEED_DARK_BEFORE_ON  = 1.0;      // 日光狀態下需先連續暗 N 次
+
+/* ================== 速度（-1~1；送到 /cmd_vel） ================== */
+static const double V_CRUISE   = 0.42; // 平時直走
+static const double V_APPROACH = 0.52; // 找到光後直走
+static const double V_BACK     = 5; // 後退速度快一點
+static const double W_SEARCH   = 0.40; // 原地右旋角速
+
+/* ===== 右旋角速度極性（若底盤角速反向，可在 launch 翻轉） ===== */
+bool TURN_RIGHT_POSITIVE = true;
+
+/* ===== 碰撞腳位上拉設定（0:OFF，1:UP；預設 OFF 給三線模組） ===== */
+int BUMP_PULL_PARAM = 0;
+
+/* ================== 狀態機 ================== */
+enum State { START_DELAY=0, CRUISE, BACK, SPIN_FIND, APPROACH };
+
+static inline void stopTwist(geometry_msgs::Twist &tw) {
+  tw.linear.x  = 0.0;
+  tw.angular.z = 0.0;
+}
+
+int main(int argc, char** argv)
+{
+  ros::init(argc, argv, "rpi_light_pattern");
+  ros::NodeHandle nh;
+
+  nh.param("turn_right_positive", TURN_RIGHT_POSITIVE, true);
+  nh.param("bump_pull", BUMP_PULL_PARAM, 0); // 0: PUD_OFF, 1: PUD_UP
+
+  setenv("WIRINGPI_GPIOMEM","1",1);
+  if (wiringPiSetupGpio()!=0) {
+    ROS_ERROR("wiringPiSetupGpio() failed");
+    return 1;
+  }
+
+  // 腳位初始化
+  pinMode(PIN_LIGHT,  INPUT); pullUpDnControl(PIN_LIGHT,  PUD_OFF); // 光敏交由模組
+  pinMode(PIN_BUMP_R, INPUT); pullUpDnControl(PIN_BUMP_R, (BUMP_PULL_PARAM==1)?PUD_UP:PUD_OFF);
+  pinMode(PIN_BUMP_L, INPUT); pullUpDnControl(PIN_BUMP_L, (BUMP_PULL_PARAM==1)?PUD_UP:PUD_OFF);
+  pinMode(PIN_KILL,   INPUT); pullUpDnControl(PIN_KILL,   (BUMP_PULL_PARAM==1)?PUD_UP:PUD_OFF);
+
+  ros::Publisher vel_pub   = nh.advertise<geometry_msgs::Twist>("/cmd_vel",    1);
+  ros::Publisher light_pub = nh.advertise<std_msgs::Int16>     ("/light_data", 1);
+  ros::Rate rate(20.0); // 20Hz
+
+  auto yaw_right = [&](double w){ return TURN_RIGHT_POSITIVE ? +w : -w; };
+
+  State     state       = START_DELAY;
+  ros::Time t_state     = ros::Time::now(); // 狀態開始時間（只在切換狀態時更新）
+  ros::Time t_loop_prev = t_state;          // 上一回圈時間（每圈更新）
+
+  // 光敏去抖與日光狀態
+  int  consec_on = 0, consec_off = 0;
+  bool light_on  = false;
+  double spin_elapsed_ms = 0.0; // 旋轉累積時間（精準控制 1.25 圈）
+  double bright_streak_ms = 0.0;
+  bool   sun_suppressed   = false;
+
+  ROS_INFO("[BOOT] KILL(BCM23)=%d  BUMP_R(17)=%d  BUMP_L(27)=%d  LIGHT(raw D0)=%d  bump_pull=%s",
+           digitalRead(PIN_KILL), digitalRead(PIN_BUMP_R), digitalRead(PIN_BUMP_L),
+           digitalRead(PIN_LIGHT), (BUMP_PULL_PARAM==1? "UP":"OFF"));
+  ROS_INFO("[START] wait %.0f ms then start", START_DELAY_MS);
+
+  while (ros::ok()) {
+    ros::Time now = ros::Time::now();
+    double dt_ms      = (now - t_loop_prev).toSec() * 1000.0;   // 與上一圈的時間差
+    double elapsed_ms = (now - t_state).toSec() * 1000.0;       // 當前狀態累積時間
+    t_loop_prev = now;
+
+    // 最高優先：緊急停止
+    if (digitalRead(PIN_KILL) == 0) {
+      geometry_msgs::Twist stop; stopTwist(stop);
+      vel_pub.publish(stop);
+      ROS_ERROR("[KILL] Emergency bumper hit (BCM23=0). Stopping node.");
+      ros::shutdown();
+      break;
+    }
+
+    // 感測讀取
+    int  rawLight = digitalRead(PIN_LIGHT);         // 0=亮, 1=暗
+    int  L        = (rawLight==0)?1:0;              // 亮=1（內部用）
+    bool bump_r   = (digitalRead(PIN_BUMP_R)==0);   // 碰到=0
+    bool bump_l   = (digitalRead(PIN_BUMP_L)==0);   // 碰到=0
+    bool bumped   = bump_l || bump_r;
+
+    // 光敏去抖（全域）
+    if (L==1) { consec_on++;  consec_off = 0; }
+    else      { consec_off++; consec_on  = 0; }
+    if (!light_on && consec_on  >= LIGHT_ON_CONSEC)  light_on = true;
+    if ( light_on && consec_off >= LIGHT_OFF_CONSEC) light_on = false;
+
+    // 發佈原始光敏（0=亮、1=暗）
+    std_msgs::Int16 lmsg; lmsg.data = rawLight; light_pub.publish(lmsg);
+
+    geometry_msgs::Twist cmd; stopTwist(cmd);
+
+    // 碰撞優先（除 START_DELAY、BACK 中途外，撞到就進 BACK）
+    if (state != START_DELAY && state != BACK && bumped) {
+      state = BACK;
+      t_state = now;
+      stopTwist(cmd);
+      spin_elapsed_ms = 0.0;
+      consec_on = consec_off = 0; light_on = false;
+      bright_streak_ms = 0.0;     sun_suppressed = false;
+      ROS_WARN("[AVOID] bump(L=%d R=%d) -> BACK %.0f ms", (int)bump_l, (int)bump_r, BACK_MS);
+    }
+
+    // 狀態機
+    switch (state) {
+      case START_DELAY:
+        stopTwist(cmd);
+        if (elapsed_ms >= START_DELAY_MS) {
+          state = CRUISE;
+          t_state = now;
+          ROS_INFO("[CRUISE] forward (V=%.2f)", V_CRUISE);
+        }
+        break;
+
+      case CRUISE:
+        cmd.linear.x = V_CRUISE;
+        break;
+
+      case BACK:
+        cmd.linear.x = -V_BACK;
+        if (elapsed_ms >= BACK_MS) {
+          state = SPIN_FIND;
+          t_state = now;
+          spin_elapsed_ms   = 0.0;
+          consec_on = consec_off = 0; light_on = false;
+          bright_streak_ms = 0.0;     sun_suppressed = false;
+          ROS_INFO("[SPIN] right for %.0f ms (~1.25 turns) to seek light (W=%.2f)", SPIN_BLOCK_MS, W_SEARCH);
+        }
+        break;
+
+      case SPIN_FIND: {
+        // 日光抑制：旋轉期間若 D0 持續亮超過門檻，暫不承認亮
+        if (rawLight == 0) bright_streak_ms += dt_ms;
+        else               bright_streak_ms  = 0.0;
+        sun_suppressed = (bright_streak_ms >= SUN_SUPPRESS_MS);
+
+        bool accept_bright = false;
+        if (!sun_suppressed) {
+          accept_bright = (consec_on >= LIGHT_ON_CONSEC);
+        } else {
+          if (consec_off >= SUN_NEED_DARK_BEFORE_ON && consec_on >= LIGHT_ON_CONSEC)
+            accept_bright = true;
+        }
+
+        if (accept_bright) {
+          cmd.angular.z = 0.0;
+          cmd.linear.x  = V_APPROACH;
+          state = APPROACH;
+          t_state = now;
+          spin_elapsed_ms = 0.0;
+          ROS_INFO("[APPROACH] light accepted%s -> forward (V=%.2f)",
+                   sun_suppressed ? " (sun-suppressed edge)" : "", V_APPROACH);
+        } else {
+          cmd.linear.x  = 0.0;
+          cmd.angular.z = yaw_right(W_SEARCH);
+          spin_elapsed_ms += dt_ms; // 累積 1.25 圈
+          if (spin_elapsed_ms >= SPIN_BLOCK_MS) {
+            state = CRUISE;
+            t_state = now;
+            stopTwist(cmd);
+            ROS_INFO("[SPIN] no qualified light after ~1.25 turns -> CRUISE");
+          }
+        }
+        break;
+      }
+
+      case APPROACH:
+        if (!light_on) {
+          state = CRUISE;
+          t_state = now;
+          stopTwist(cmd);
+          ROS_INFO("[CRUISE] lost light -> forward");
+        } else {
+          cmd.angular.z = 0.0;
+          cmd.linear.x  = V_APPROACH;
+        }
+        break;
+    }
+
+    // 每秒印一次除錯
+    static int dbg=0; if ((++dbg % 20) == 0) {
+      ROS_INFO("[DBG] st=%d KILL=%d bumpL=%d bumpR=%d light=%d spin_ms=%.0f bright_ms=%.0f sun=%d",
+               (int)state,
+               digitalRead(PIN_KILL),
+               (int)(digitalRead(PIN_BUMP_L)==0),
+               (int)(digitalRead(PIN_BUMP_R)==0),
+               digitalRead(PIN_LIGHT),
+               spin_elapsed_ms, bright_streak_ms, (int)sun_suppressed);
+    }
+
+    vel_pub.publish(cmd);
+    ros::spinOnce();
+    rate.sleep();
+    // 注意：不要在這裡改 t_state，已在狀態轉換時更新
+  }
+
+  return 0;
+}
+

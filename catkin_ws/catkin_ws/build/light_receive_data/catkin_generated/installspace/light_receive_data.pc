@@ -1,0 +1,8 @@
+prefix=/usr/local
+
+Name: light_receive_data
+Description: Description of light_receive_data
+Version: 0.0.0
+Cflags: 
+Libs: -L${prefix}/lib 
+Requires: roscpp std_msgs

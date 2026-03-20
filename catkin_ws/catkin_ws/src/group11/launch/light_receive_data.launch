@@ -1,0 +1,40 @@
+<launch>
+
+  <!-- Arduino rosserial：讓 Arduino 發佈 /light_data（std_msgs/Int16）與 /ir_ratio（std_msgs/Float32） -->
+  <node pkg="rosserial_python" type="serial_node.py" name="connect_arduino" output="screen">
+    <param name="~port" value="/dev/ttyACM0"/>
+    <param name="~baud" value="115200"/>
+  </node>
+
+  <!-- RPi 導航節點 -->
+  <node pkg="group11" type="lightreceivedata" name="rpi_light_nav" output="screen">
+    <env name="WIRINGPI_GPIOMEM" value="1"/>
+
+    <!-- 初始亮/暗門檻（啟動後會用動態校正覆蓋；保留成可調預設） -->
+    <param name="light_bright_thresh" value="200"/>
+    <param name="light_dark_thresh"  value="260"/>
+
+    <!-- 旋轉方向/按鍵上拉設定 -->
+    <param name="turn_right_positive" value="true"/>
+    <param name="bump_pull" value="0"/>
+
+    <!-- 抗眩光係數（avg <= baseline*glare_factor 視為環境眩光而忽略）-->
+    <param name="glare_factor" value="0.80"/>
+
+    <!-- 直走左修正（修掉一開始往右偏），可微調 0.02~0.08 -->
+    <param name="fwd_trim_left" value="0.05"/>
+
+    <!-- Beacon1_600 視窗（只有 KILL 觸發後才會啟用） -->
+    <param name="beacon_ratio_min" value="0.27"/>
+    <param name="beacon_ratio_max" value="0.32"/>
+
+    <!-- 退出遲滯視窗（可不調，預設較寬） -->
+    <param name="beacon_exit_min" value="0.24"/>
+    <param name="beacon_exit_max" value="0.35"/>
+
+    <!-- 若你的 Arduino 發佈的 IR topic 名稱不是 /ir_ratio，可用 remap -->
+    <!-- <remap from="ir_ratio" to="/your_ir_topic"/> -->
+  </node>
+
+</launch>
+

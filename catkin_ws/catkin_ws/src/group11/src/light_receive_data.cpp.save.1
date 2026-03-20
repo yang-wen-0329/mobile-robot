@@ -1,0 +1,288 @@
+#include <ros/ros.h>
+#include <geometry_msgs/Twist.h>
+#include <std_msgs/Int16.h>
+#include <wiringPi.h>
+#include <deque>
+#include <termios.h>
+#include <unistd.h>
+#include <sys/select.h>
+
+/* ========== Pi 腳位（BCM） ========== */
+static const int PIN_BUMP_R = 17; // 右碰=0
+static const int PIN_BUMP_L = 27; // 左碰=0
+static const int PIN_KILL   = 23; // 急停=0
+
+/* ========== 參數 ========== */
+static const double START_DELAY_MS = 600.0;
+static const double BACK_MS        = 2000.0;   // ← 改成後退兩秒
+static const double ONE_TURN_MS    = 5000.0;
+static const double SPIN_TURNS     = 1.25;
+static const double SPIN_BLOCK_MS  = ONE_TURN_MS * SPIN_TURNS;
+
+static const int    LIGHT_WIN      = 5;
+static       int    LIGHT_BRIGHT_T = 600;
+static       int    LIGHT_DARK_T   = 260;
+
+static const double V_CRUISE   = 0.8;
+static const double V_APPROACH = 0.9;
+static const double V_BACK     = 0.5;
+static const double W_SEARCH   = 0.70;
+
+bool TURN_RIGHT_POSITIVE = true;
+int BUMP_PULL_PARAM = 0;
+
+/* ========== 狀態機 ========== */
+enum State { WAIT_START=0, START_DELAY, CRUISE, BACK, SPIN_FIND, APPROACH };
+
+static inline void stopTwist(geometry_msgs::Twist &tw){
+    tw.linear.x=0.0;
+    tw.angular.z=0.0;
+}
+
+/* ========== 亮度濾波（0~1023；小＝亮） ========== */
+struct LightFilter {
+    std::deque<int> win;
+    int sum=0, avg=0;
+    bool light_on=false;
+    int consec_on=0, consec_off=0;
+    void push(int v){
+        win.push_back(v);
+        sum += v;
+        if ((int)win.size() > LIGHT_WIN){
+            sum -= win.front();
+            win.pop_front();
+        }
+        avg = sum / (int)win.size();
+        if (!light_on){
+            if (avg <= LIGHT_BRIGHT_T) consec_on++, consec_off=0;
+            else consec_off++, consec_on=0;
+            if (consec_on >= 2) light_on = true;
+        }else{
+            if (avg >= LIGHT_DARK_T) consec_off++, consec_on=0;
+            else consec_on++, consec_off=0;
+            if (consec_off >= 4) light_on = false;
+        }
+    }
+} g_light;
+
+volatile int g_last_light = 0;
+void lightCb(const std_msgs::Int16::ConstPtr& msg){
+    g_last_light = msg->data;
+}
+
+/* ========== 終端機 raw 模式處理 ========== */
+static termios g_old_tio;
+static bool g_raw_on = false;
+
+void enableStdinRaw(){
+    if (g_raw_on) return;
+    termios new_tio{};
+    tcgetattr(STDIN_FILENO, &g_old_tio);
+    new_tio = g_old_tio;
+    new_tio.c_lflag &= ~(ICANON | ECHO);
+    new_tio.c_cc[VMIN] = 0;
+    new_tio.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &new_tio);
+    g_raw_on = true;
+}
+
+void restoreStdin(){
+    if (!g_raw_on) return;
+    tcsetattr(STDIN_FILENO, TCSANOW, &g_old_tio);
+    g_raw_on = false;
+}
+
+int readKeyNonBlock(){
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(STDIN_FILENO, &rfds);
+    timeval tv{0, 0};
+    int r = select(STDIN_FILENO+1, &rfds, nullptr, nullptr, &tv);
+    if (r > 0 && FD_ISSET(STDIN_FILENO, &rfds)){
+        unsigned char c;
+        if (read(STDIN_FILENO, &c, 1) == 1) return (int)c;
+    }
+    return -1;
+}
+
+/* ========== 主程式 ========== */
+int main(int argc, char **argv){
+    ros::init(argc, argv, "rpi_light_nav");
+    ros::NodeHandle nh;
+
+    nh.param("turn_right_positive", TURN_RIGHT_POSITIVE, true);
+    nh.param("bump_pull", BUMP_PULL_PARAM, 0);
+    nh.param("light_bright_thresh", LIGHT_BRIGHT_T, LIGHT_BRIGHT_T);
+    nh.param("light_dark_thresh", LIGHT_DARK_T, LIGHT_DARK_T);
+
+    setenv("WIRINGPI_GPIOMEM","1",1);
+    if (wiringPiSetupGpio()!=0){
+        ROS_ERROR("wiringPiSetupGpio() failed");
+        return 1;
+    }
+
+    pinMode(PIN_BUMP_R, INPUT);
+    pullUpDnControl(PIN_BUMP_R, (BUMP_PULL_PARAM==1)?PUD_UP:PUD_OFF);
+    pinMode(PIN_BUMP_L, INPUT);
+    pullUpDnControl(PIN_BUMP_L, (BUMP_PULL_PARAM==1)?PUD_UP:PUD_OFF);
+    pinMode(PIN_KILL, INPUT);
+    pullUpDnControl(PIN_KILL, (BUMP_PULL_PARAM==1)?PUD_UP:PUD_OFF);
+
+    ros::Publisher vel_pub = nh.advertise<geometry_msgs::Twist>("cmd_vel", 1);
+    ros::Subscriber sub_lux = nh.subscribe<std_msgs::Int16>("light_data", 10, &lightCb);
+    ros::Rate rate(20.0);
+
+    auto yaw_right = [&](double w){ return TURN_RIGHT_POSITIVE ? +w : -w; };
+    auto yaw_left  = [&](double w){ return TURN_RIGHT_POSITIVE ? -w : +w; };
+
+    State state = WAIT_START;
+    ros::Time t_state = ros::Time::now();
+    ros::Time t_loop_prev = t_state;
+    double spin_elapsed_ms = 0.0;
+
+    ROS_INFO("[BOOT] READY. Press 's' to start. (bright=%d, dark=%d; small=lux=bright)", LIGHT_BRIGHT_T, LIGHT_DARK_T);
+    ROS_INFO("KILL=%d BUMP_R=%d BUMP_L=%d", digitalRead(PIN_KILL), digitalRead(PIN_BUMP_R), digitalRead(PIN_BUMP_L));
+
+    enableStdinRaw();
+    int dbg=0;
+
+    while (ros::ok()){
+        ros::Time now = ros::Time::now();
+        double dt_ms = (now - t_loop_prev).toSec()*1000.0;
+        double elapsed_ms = (now - t_state).toSec()*1000.0;
+        t_loop_prev = now;
+
+        if (digitalRead(PIN_KILL) == 0){
+            geometry_msgs::Twist stop;
+            stopTwist(stop);
+            vel_pub.publish(stop);
+            ROS_ERROR("[KILL] Emergency bumper hit. Stopping node.");
+            restoreStdin();
+            ros::shutdown();
+            break;
+        }
+
+        g_light.push(g_last_light);
+        bool bump_r = (digitalRead(PIN_BUMP_R)==0);
+        bool bump_l = (digitalRead(PIN_BUMP_L)==0);
+        bool bumped = bump_l || bump_r;
+
+        geometry_msgs::Twist cmd;
+        stopTwist(cmd);
+
+        switch(state){
+            case WAIT_START:{
+                if ((++dbg % 20) == 0){
+                    ROS_INFO("[WAIT] press 's' to start bumpL=%d bumpR=%d lux_raw=%d lux_avg=%d",
+                             (int)bump_l, (int)bump_r, g_last_light, g_light.avg);
+                }
+                int ch = readKeyNonBlock();
+                if (ch=='s' || ch=='S'){
+                    ROS_INFO("[START] key 's' pressed. Enter START_DELAY (%.0f ms)", START_DELAY_MS);
+                    state = START_DELAY;
+                    t_state = now;
+                    restoreStdin();
+                }
+                break;
+            }
+
+            case START_DELAY:
+                if (elapsed_ms >= START_DELAY_MS){
+                    state = CRUISE;
+                    t_state = now;
+                    ROS_INFO("[CRUISE] forward (V=%.2f)", V_CRUISE);
+                }
+                break;
+
+            case CRUISE:
+                if (bumped){
+                    state = BACK;
+                    t_state = now;
+                    spin_elapsed_ms = 0.0;
+                    g_light.consec_on=g_light.consec_off=0;
+                    g_light.light_on=false;
+                    ROS_WARN("[AVOID] bump(L=%d R=%d) - BACK %.0f ms", (int)bump_l,(int)bump_r,BACK_MS);
+                } else {
+                    cmd.linear.x = V_CRUISE;
+                }
+                break;
+
+            case BACK:
+                cmd.linear.x = -V_BACK;
+                if (elapsed_ms >= BACK_MS){
+                    // ← 修改這裡：依左右碰撞決定旋轉方向
+                    if (bump_r && !bump_l){
+                        state = SPIN_FIND;
+                        t_state = now;
+                        spin_elapsed_ms = 0.0;
+                        g_light.consec_on=g_light.consec_off=0;
+                        g_light.light_on=false;
+                        ROS_INFO("[SPIN] left after right bump (%.0f ms)", SPIN_BLOCK_MS);
+                        cmd.angular.z = yaw_left(W_SEARCH);
+                    } else if (bump_l && !bump_r){
+                        state = SPIN_FIND;
+                        t_state = now;
+                        spin_elapsed_ms = 0.0;
+                        g_light.consec_on=g_light.consec_off=0;
+                        g_light.light_on=false;
+                        ROS_INFO("[SPIN] right after left bump (%.0f ms)", SPIN_BLOCK_MS);
+                        cmd.angular.z = yaw_right(W_SEARCH);
+                    } else {
+                        state = SPIN_FIND;
+                        t_state = now;
+                        spin_elapsed_ms = 0.0;
+                        ROS_INFO("[SPIN] both bump - default right (%.0f ms)", SPIN_BLOCK_MS);
+                        cmd.angular.z = yaw_right(W_SEARCH);
+                    }
+                }
+                break;
+
+            case SPIN_FIND:{
+                if (g_light.light_on){
+                    cmd.angular.z = 0.0;
+                    cmd.linear.x = V_APPROACH;
+                    state = APPROACH;
+                    t_state = now;
+                    spin_elapsed_ms = 0.0;
+                    ROS_INFO("[APPROACH] light accepted - forward (V=%.2f) avg=%d", V_APPROACH, g_light.avg);
+                }else{
+                    cmd.linear.x = 0.0;
+                    cmd.angular.z = yaw_right(W_SEARCH);
+                    spin_elapsed_ms += dt_ms;
+                    if (spin_elapsed_ms >= SPIN_BLOCK_MS){
+                        state = CRUISE;
+                        t_state = now;
+                        stopTwist(cmd);
+                        ROS_INFO("[SPIN] no qualified light after ~1.25 turns - CRUISE");
+                    }
+                }
+                break;
+            }
+
+            case APPROACH:
+                if (!g_light.light_on){
+                    state = CRUISE;
+                    t_state = now;
+                    stopTwist(cmd);
+                    ROS_INFO("[CRUISE] lost light(avg=%d) - forward", g_light.avg);
+                }else{
+                    cmd.angular.z = 0.0;
+                    cmd.linear.x = V_APPROACH;
+                }
+                break;
+        }
+
+        if (state != WAIT_START && (++dbg % 20) == 0){
+            ROS_INFO("[DBG] st=%d bumpL=%d bumpR=%d lux_raw=%d lux_avg=%d light_on=%d spin_ms=%.0f",
+                     (int)state, (int)bump_l, (int)bump_r, g_last_light, g_light.avg, (int)g_light.light_on, spin_elapsed_ms);
+        }
+
+        vel_pub.publish(cmd);
+        ros::spinOnce();
+        rate.sleep();
+    }
+
+    restoreStdin();
+    return 0;
+}
+

@@ -1,0 +1,42 @@
+<launch>
+
+  <!-- Arduino rosserial：發佈 /light_data (Int16) 與 /ir_ratio (Float32) -->
+  <node pkg="rosserial_python" type="serial_node.py" name="hrc2025_connect_arduino" output="screen">
+    <param name="~port" value="/dev/ttyACM0"/>
+    <param name="~baud" value="115200"/>
+  </node>
+
+  <!-- HRC 2025 作弊路線導航節點 -->
+  <node pkg="group11" type="hrc2025_cheat_nav" name="hrc2025_nav" output="screen">
+    <env name="WIRINGPI_GPIOMEM" value="1"/>
+
+    <!-- 光門檻（啟動後仍會自動校正覆蓋，這裡只是預設值） -->
+    <param name="light_bright_thresh" value="200"/>
+    <param name="light_dark_thresh"  value="260"/>
+
+    <!-- 方向/上拉 -->
+    <param name="turn_right_positive" value="true"/>
+    <param name="bump_pull" value="0"/>
+
+    <!-- 抗眩光 -->
+    <param name="glare_factor" value="0.80"/>
+
+    <!-- 直走修正：右偏就調大一點（0.02~0.08） -->
+    <param name="fwd_trim_left" value="0.05"/>
+
+    <!-- IR 雜訊門檻：遠距離看不到可調小(0.03)，亂跳就調大(0.06~0.08) -->
+    <param name="ir_noise_floor" value="0.05"/>
+
+    <!-- Beacon ratio 退出保持時間（ms） -->
+    <param name="beacon_exit_hold_ms" value="1200"/>
+
+    <!-- 攻門前進/搜尋角速度（若太衝可調小 v_beacon_fwd） -->
+    <param name="v_beacon_fwd" value="1.00"/>
+    <param name="w_beacon_search" value="0.45"/>
+
+    <!-- topic 若有需要可 remap -->
+    <!-- <remap from="ir_ratio" to="/ir_ratio"/> -->
+  </node>
+
+</launch>
+
